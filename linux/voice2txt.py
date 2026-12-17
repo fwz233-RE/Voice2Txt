@@ -1164,6 +1164,12 @@ class X11:
                 if atom == self.atom("_NET_ACTIVE_WINDOW"):
                     handler("active", 0, 0)
 
+    def get_input_focus(self):
+        w = c_ulong(0)
+        rev = c_int(0)
+        self.xlib.XGetInputFocus(self.dpy, byref(w), byref(rev))
+        return int(w.value)
+
     def get_active_window(self):
         xid = self._get_property_window(self.root, "_NET_ACTIVE_WINDOW")
         if xid:
@@ -2559,15 +2565,27 @@ class App:
                 except Exception:
                     pass
                 if own_xid:
+                    log("paste: bounce own=%s focus=%s" % (hex(own_xid), hex(self.x11.get_input_focus() or 0)))
                     self.main_window.set_accept_focus(True)
-                    self.x11.activate_window(own_xid)
+                    self.main_window.set_focus_on_map(True)
+                    try:
+                        self.main_window.present_with_time(Gdk.CURRENT_TIME)
+                    except Exception:
+                        self.main_window.present()
+                    try:
+                        self.main_window.get_display().sync()
+                    except Exception:
+                        pass
 
                     def refocus_and_paste():
+                        log("paste: bounce back target=%s active=%s focus=%s" % (
+                            hex(target), hex(self.x11.get_active_window() or 0),
+                            hex(self.x11.get_input_focus() or 0)))
                         self.x11.activate_window(target)
                         GLib.timeout_add(260, self._paste_ctrl_down)
                         return False
 
-                    GLib.timeout_add(90, refocus_and_paste)
+                    GLib.timeout_add(140, refocus_and_paste)
                     return True
             self.x11.activate_window(target)
             GLib.timeout_add(260, self._paste_ctrl_down)
@@ -2594,7 +2612,9 @@ class App:
 
     def _paste_ctrl_up(self):
         self.x11.send_keysym_event("Control_L", False)
-        log("paste: sent Ctrl+V")
+        log("paste: sent Ctrl+V active=%s focus=%s" % (
+            hex(self.x11.get_active_window() or 0),
+            hex(self.x11.get_input_focus() or 0)))
         self._schedule_hide_panel(200)
         return False
 
