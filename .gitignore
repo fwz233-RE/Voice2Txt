@@ -11,3 +11,5 @@ dist/
 .stdin
 .tone.wav
 assets/MaterialSymbolsRounded.ttf
+__pycache__/
+*.pyc

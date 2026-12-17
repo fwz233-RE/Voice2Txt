@@ -1,7 +1,8 @@
 ﻿// Voice2Txt - Windows voice-to-text (port of voicestick-mindex for macOS)
-// Hold the hotkey (default: Fn) to talk, release -> Xiaomi MiMo-V2.5-ASR
-// (Token Plan API) transcribes, result is pasted into the focused window.
+// Hold the hotkey (default: F3) to talk, release -> DeepSeek ASR
+// (/v1/tools/asr) transcribes, result is pasted into the focused window.
 // API key is read from environment variables or a local config file only.
+// The Linux build lives in linux/voice2txt.py; both share the config.txt format.
 //
 // NOTE: this file is compiled both by Windows PowerShell 5.1 Add-Type (C# 5
 // compiler) and by the .NET SDK, so keep the syntax C# 5 compatible:
@@ -354,22 +355,28 @@ namespace Voice2Txt
     public class AppConfig
     {
         public string ApiKey = "";
-        public string Hotkey = "Fn";
-        public string Model = "mimo-v2.5-asr";
-        public string BaseUrl = "";   // empty = auto by key prefix (see ResolveBaseUrl)
-        public string Language = "auto";
+        public string Hotkey = "F3";
+        public string BaseUrl = "";   // empty = DeepSeek ASR endpoint (see ResolveBaseUrl)
         public bool AutoPaste = true;
 
-        public const string TokenPlanUrl = "https://token-plan-cn.xiaomimimo.com/v1/chat/completions";
-        public const string OfficialUrl = "https://api.xiaomimimo.com/v1/chat/completions";
+        public const string DeepSeekAsrUrl = "https://api.deepseek.com/v1/tools/asr";
 
-        // Token Plan keys start with "tp-" and use the token-plan-* clusters;
-        // regular MiMo open-platform keys use the official endpoint.
         public string ResolveBaseUrl()
         {
             string url = BaseUrl == null ? "" : BaseUrl.Trim();
             if (url.Length > 0) return url;
-            return ApiKey.Trim().StartsWith("tp-") ? TokenPlanUrl : OfficialUrl;
+            return DeepSeekAsrUrl;
+        }
+
+        // DeepSeek balance API: GET <origin>/user/balance
+        public static string BalanceUrl(string endpoint)
+        {
+            try
+            {
+                Uri u = new Uri(endpoint);
+                return u.Scheme + "://" + u.Authority + "/user/balance";
+            }
+            catch { return "https://api.deepseek.com/user/balance"; }
         }
 
         static string ConfigDir()
@@ -400,20 +407,16 @@ namespace Voice2Txt
                 }
             }
 
-            string key = Environment.GetEnvironmentVariable("MIMO_API_KEY");
-            if (string.IsNullOrEmpty(key)) key = Environment.GetEnvironmentVariable("DASHSCOPE_API_KEY");
-            if (string.IsNullOrEmpty(key)) key = Environment.GetEnvironmentVariable("ALIYUN_API_KEY");
+            string key = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
             if (string.IsNullOrEmpty(key)) key = Environment.GetEnvironmentVariable("VOICE_TO_TEXT_API_KEY");
             string fileKey;
             if (string.IsNullOrEmpty(key) && values.TryGetValue("API_KEY", out fileKey)) key = fileKey;
-            if (string.IsNullOrEmpty(key) && values.TryGetValue("MIMO_API_KEY", out fileKey)) key = fileKey;
+            if (string.IsNullOrEmpty(key) && values.TryGetValue("DEEPSEEK_API_KEY", out fileKey)) key = fileKey;
             cfg.ApiKey = key == null ? "" : key.Trim();
 
             string v;
             if (values.TryGetValue("HOTKEY", out v) && v.Length > 0) cfg.Hotkey = v;
-            if (values.TryGetValue("MODEL", out v) && v.Length > 0) cfg.Model = v;
             if (values.TryGetValue("BASE_URL", out v)) cfg.BaseUrl = v;
-            if (values.TryGetValue("LANGUAGE", out v) && v.Length > 0) cfg.Language = v;
             if (values.TryGetValue("AUTO_PASTE", out v)) cfg.AutoPaste = (v == "1" || v.ToLowerInvariant() == "true");
             return cfg;
         }
@@ -424,9 +427,7 @@ namespace Voice2Txt
             sb.AppendLine("# Voice2Txt local config. Keep this file private; it contains your API key.");
             sb.AppendLine("API_KEY=" + ApiKey);
             sb.AppendLine("HOTKEY=" + Hotkey);
-            sb.AppendLine("MODEL=" + Model);
             sb.AppendLine("BASE_URL=" + BaseUrl);
-            sb.AppendLine("LANGUAGE=" + Language);
             sb.AppendLine("AUTO_PASTE=" + (AutoPaste ? "1" : "0"));
             File.WriteAllText(ConfigPath(), sb.ToString());
         }
@@ -766,85 +767,72 @@ namespace Voice2Txt
     }
 
     // ------------------------------------------------------------------
-    // MiMo-V2.5-ASR client (Token Plan API, OpenAI-compatible chat format)
-    // POST {base} with header "api-key: tp-...", body:
-    //   {"model":"mimo-v2.5-asr","messages":[{"role":"user","content":[
-    //     {"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,..."}}]}],
-    //    "asr_options":{"language":"auto"}}
-    // Result: choices[0].message.content
+    // DeepSeek ASR client
+    // POST https://api.deepseek.com/v1/tools/asr
+    //   header "Authorization: Bearer <key>"
+    //   multipart/form-data, field "file" = 16-bit PCM WAV
+    // Response: {"request_id":"...","text":"...","duration_ms":3200}
+    // Limits: <= 120 s, <= 8 MiB; language is auto-detected.
     // ------------------------------------------------------------------
     public class AsrResult
     {
         public string Text = "";
-        public int TotalTokens = 0;
+        public int DurationMs = 0;
     }
 
-    public class MimoAsrClient
+    public class DeepSeekAsrClient
     {
         readonly AppConfig config;
 
-        public MimoAsrClient(AppConfig config) { this.config = config; }
+        public DeepSeekAsrClient(AppConfig config) { this.config = config; }
 
         public async Task<AsrResult> RecognizeAsync(byte[] wavBytes)
         {
             string apiKey = config.ApiKey.Trim();
             if (apiKey.Length == 0)
-                throw new InvalidOperationException("请先在设置中填入 API Key（Token Plan 为 tp- 开头，官方订阅为 MIMO_API_KEY）。");
+                throw new InvalidOperationException("请先在设置中填入 DeepSeek API Key（或设置环境变量 DEEPSEEK_API_KEY）。");
             string baseUrl = config.ResolveBaseUrl();
-
-            string dataUri = "data:audio/wav;base64," + Convert.ToBase64String(wavBytes);
-
-            Dictionary<string, object> inputAudio = new Dictionary<string, object>();
-            inputAudio["data"] = dataUri;
-            Dictionary<string, object> audioPart = new Dictionary<string, object>();
-            audioPart["type"] = "input_audio";
-            audioPart["input_audio"] = inputAudio;
-            List<object> content = new List<object>();
-            content.Add(audioPart);
-            Dictionary<string, object> userMessage = new Dictionary<string, object>();
-            userMessage["role"] = "user";
-            userMessage["content"] = content;
-            List<object> messages = new List<object>();
-            messages.Add(userMessage);
-            Dictionary<string, object> asrOptions = new Dictionary<string, object>();
-            asrOptions["language"] = config.Language;
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["model"] = config.Model;
-            body["messages"] = messages;
-            body["asr_options"] = asrOptions;
 
             using (HttpClient http = new HttpClient())
             {
                 http.Timeout = TimeSpan.FromSeconds(180);
                 using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, baseUrl))
                 {
-                    // both auth styles accepted by the platform: send both so any
-                    // subscription type (official / Token Plan) just works
-                    req.Headers.Add("api-key", apiKey);
                     req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-                    req.Content = new StringContent(MiniJson.Write(body), Encoding.UTF8, "application/json");
-                    HttpResponseMessage resp = await http.SendAsync(req);
-                    string json = await resp.Content.ReadAsStringAsync();
-                    object node = null;
-                    try { node = MiniJson.Parse(json); }
-                    catch { }
-                    if (!resp.IsSuccessStatusCode)
+                    using (MultipartFormDataContent form = new MultipartFormDataContent())
                     {
-                        string message = MiniJson.GetString(MiniJson.Get(node, "error"), "message");
-                        if (message == null && json.Length > 0) message = json.Substring(0, Math.Min(200, json.Length));
-                        if (message == null) message = "HTTP " + (int)resp.StatusCode;
-                        if ((int)resp.StatusCode == 401)
-                            message = message + "（请核对 Key 类型：tp- 开头走 Token Plan 集群，官方订阅走 api.xiaomimimo.com；可在 config.txt 用 BASE_URL 覆盖，当前：" + baseUrl + "）";
-                        throw new InvalidOperationException(message);
+                        ByteArrayContent audio = new ByteArrayContent(wavBytes);
+                        audio.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("audio/wav");
+                        form.Add(audio, "file", "audio.wav");
+                        req.Content = form;
+                        using (HttpResponseMessage resp = await http.SendAsync(req))
+                        {
+                            string json = await resp.Content.ReadAsStringAsync();
+                            object node = null;
+                            try { node = MiniJson.Parse(json); }
+                            catch { }
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                string message = MiniJson.GetString(MiniJson.Get(node, "error"), "message");
+                                if (message == null && json.Length > 0) message = json.Substring(0, Math.Min(200, json.Length));
+                                if (message == null) message = "HTTP " + (int)resp.StatusCode;
+                                int code = (int)resp.StatusCode;
+                                if (code == 401)
+                                    message = message + "（请核对 DeepSeek API Key；当前端点：" + baseUrl + "）";
+                                else if (code == 413)
+                                    message = message + "（音频超过 8 MiB 上限）";
+                                else if (code == 429)
+                                    message = message + "（并发请求超过上限，请稍后再试）";
+                                throw new InvalidOperationException(message);
+                            }
+                            AsrResult result = new AsrResult();
+                            string text = MiniJson.GetString(node, "text");
+                            result.Text = text == null ? "" : text.Trim();
+                            object duration = MiniJson.Get(node, "duration_ms");
+                            if (duration is double) result.DurationMs = (int)(double)duration;
+                            return result;
+                        }
                     }
-                    AsrResult result = new AsrResult();
-                    object message0 = MiniJson.Get(MiniJson.Index(MiniJson.Get(node, "choices"), 0), "message");
-                    string text = MiniJson.GetString(message0, "content");
-                    result.Text = text == null ? "" : text.Trim();
-                    object usage = MiniJson.Get(node, "usage");
-                    object tokens = MiniJson.Get(usage, "total_tokens");
-                    if (tokens is double) result.TotalTokens = (int)(double)tokens;
-                    return result;
                 }
             }
         }
@@ -961,7 +949,7 @@ namespace Voice2Txt
 
         public const int HoldMillis = 250;
 
-        public HotkeyCombo Combo = HotkeyCombo.Parse("Fn");
+        public HotkeyCombo Combo = HotkeyCombo.Parse("F3");
 
         [StructLayout(LayoutKind.Sequential)]
         struct RAWINPUTDEVICE
@@ -1176,11 +1164,11 @@ namespace Voice2Txt
         readonly RawKeyMonitor monitor;
         readonly TextBox keyBox;
         readonly TextBox hotkeyBox;
-        readonly ComboBox langBox;
         readonly CheckBox pasteBox;
         readonly CheckBox autoStartBox;
         readonly Button captureBtn;
         readonly Label captureStatus;
+        readonly Label balanceLabel;
 
         public SettingsForm(AppConfig config, RawKeyMonitor monitor)
         {
@@ -1198,10 +1186,10 @@ namespace Voice2Txt
             SuspendLayout();
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(440, 300);
+            ClientSize = new Size(440, 260);
 
             Label keyLabel = new Label();
-            keyLabel.Text = "API Key:";
+            keyLabel.Text = "DeepSeek API Key:";
             keyLabel.SetBounds(12, 12, 400, 20);
             keyBox = new TextBox();
             keyBox.SetBounds(12, 34, 416, 24);
@@ -1220,7 +1208,7 @@ namespace Voice2Txt
             captureBtn.Click += delegate
             {
                 monitor.BeginCapture();
-                captureStatus.Text = "请按下按键（如 Fn）… 8 秒内有效";
+                captureStatus.Text = "请按下按键（如 F3）… 8 秒内有效";
             };
             monitor.KeyCaptured += OnKeyCaptured;
             monitor.CaptureTimedOut += OnCaptureTimeout;
@@ -1230,42 +1218,123 @@ namespace Voice2Txt
             captureStatus.ForeColor = Color.Gray;
             captureStatus.Text = "Fn 等非常规键请用「录制热键」实测绑定";
 
-            Label langLabel = new Label();
-            langLabel.Text = "识别语言:";
-            langLabel.SetBounds(12, 152, 380, 20);
-            langBox = new ComboBox();
-            langBox.SetBounds(12, 174, 120, 24);
-            langBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            langBox.Items.AddRange(new object[] { "auto", "zh", "en" });
-            langBox.SelectedItem = config.Language;
-            if (langBox.SelectedIndex < 0) { langBox.Items.Add(config.Language); langBox.SelectedItem = config.Language; }
-
             pasteBox = new CheckBox();
             pasteBox.Text = "识别完成后自动粘贴到前台窗口";
-            pasteBox.SetBounds(150, 174, 278, 24);
+            pasteBox.SetBounds(12, 154, 416, 24);
             pasteBox.Checked = config.AutoPaste;
 
             autoStartBox = new CheckBox();
             autoStartBox.Text = "开机自启动";
-            autoStartBox.SetBounds(12, 204, 200, 24);
+            autoStartBox.SetBounds(12, 184, 200, 24);
             autoStartBox.Checked = AppIcon.GetAutoStart();
+
+            balanceLabel = new Label();
+            balanceLabel.Text = "DeepSeek 余额: 未查询";
+            balanceLabel.SetBounds(12, 214, 320, 20);
+            balanceLabel.ForeColor = Color.DimGray;
+            Button balanceBtn = new Button();
+            balanceBtn.Text = "查询余额";
+            balanceBtn.SetBounds(336, 208, 92, 26);
+            balanceBtn.Click += delegate { RefreshBalance(); };
 
             Button ok = new Button();
             ok.Text = "保存";
             ok.DialogResult = DialogResult.OK;
-            ok.SetBounds(252, 240, 85, 30);
+            ok.SetBounds(252, 246, 85, 30);
             Button cancel = new Button();
             cancel.Text = "取消";
             cancel.DialogResult = DialogResult.Cancel;
-            cancel.SetBounds(343, 240, 85, 30);
+            cancel.SetBounds(343, 246, 85, 30);
 
             AcceptButton = ok;
             CancelButton = cancel;
             Controls.AddRange(new Control[] {
                 keyLabel, keyBox, hotkeyLabel, hotkeyBox, captureBtn, captureStatus,
-                langLabel, langBox, pasteBox, autoStartBox, ok, cancel });
-            ClientSize = new Size(440, 284);
+                pasteBox, autoStartBox, balanceLabel, balanceBtn, ok, cancel });
+            ClientSize = new Size(440, 288);
+            Shown += delegate
+            {
+                if (config.ApiKey.Trim().Length > 0) RefreshBalance();
+            };
             ResumeLayout(true);
+        }
+
+        void RefreshBalance()
+        {
+            string key = keyBox.Text.Trim();
+            if (key.Length == 0)
+            {
+                balanceLabel.Text = "DeepSeek 余额: 请先填写 API Key";
+                return;
+            }
+            balanceLabel.Text = "DeepSeek 余额: 查询中…";
+            string url = AppConfig.BalanceUrl(config.ResolveBaseUrl());
+            Task.Run(async delegate
+            {
+                string text;
+                try { text = await FetchBalanceTextAsync(key, url); }
+                catch (Exception ex) { text = "查询失败: " + ex.Message; }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (!IsDisposed) balanceLabel.Text = "DeepSeek 余额: " + text;
+                    });
+                }
+                catch { }
+            });
+        }
+
+        static async Task<string> FetchBalanceTextAsync(string apiKey, string url)
+        {
+            using (HttpClient http = new HttpClient())
+            {
+                http.Timeout = TimeSpan.FromSeconds(15);
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+                    req.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+                    using (HttpResponseMessage resp = await http.SendAsync(req))
+                    {
+                        string json = await resp.Content.ReadAsStringAsync();
+                        object node = null;
+                        try { node = MiniJson.Parse(json); }
+                        catch { }
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            string message = MiniJson.GetString(MiniJson.Get(node, "error"), "message");
+                            if (message == null && json.Length > 0) message = json.Substring(0, Math.Min(200, json.Length));
+                            if (message == null) message = "HTTP " + (int)resp.StatusCode;
+                            throw new InvalidOperationException(message);
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        object infos = MiniJson.Get(node, "balance_infos");
+                        System.Collections.IList list = infos as System.Collections.IList;
+                        if (list != null)
+                        {
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                object info = list[i];
+                                string currency = MiniJson.GetString(info, "currency");
+                                string total = MiniJson.GetString(info, "total_balance");
+                                string granted = MiniJson.GetString(info, "granted_balance");
+                                string topped = MiniJson.GetString(info, "topped_up_balance");
+                                if (sb.Length > 0) sb.Append("；");
+                                sb.Append(currency == null ? "" : currency).Append(' ').Append(total == null ? "" : total);
+                                if (!string.IsNullOrEmpty(granted) || !string.IsNullOrEmpty(topped))
+                                    sb.Append("（充值 ").Append(topped == null ? "0" : topped)
+                                      .Append(" / 赠金 ").Append(granted == null ? "0" : granted).Append("）");
+                            }
+                        }
+                        object available = MiniJson.Get(node, "is_available");
+                        bool ok = available is bool && (bool)available;
+                        string status = ok ? "可用" : "不可用";
+                        if (sb.Length > 0) return status + " · " + sb.ToString();
+                        return status;
+                    }
+                }
+            }
         }
 
         void OnKeyCaptured(int id)
@@ -1298,8 +1367,7 @@ namespace Voice2Txt
             if (DialogResult == DialogResult.OK)
             {
                 config.ApiKey = keyBox.Text.Trim();
-                config.Hotkey = hotkeyBox.Text.Trim().Length > 0 ? hotkeyBox.Text.Trim() : "Fn";
-                config.Language = langBox.SelectedItem == null ? "auto" : langBox.SelectedItem.ToString();
+                config.Hotkey = hotkeyBox.Text.Trim().Length > 0 ? hotkeyBox.Text.Trim() : "F3";
                 config.AutoPaste = pasteBox.Checked;
                 config.Save();
                 AppIcon.SetAutoStart(autoStartBox.Checked);
@@ -1347,14 +1415,14 @@ namespace Voice2Txt
     public class MainForm : Form
     {
         readonly AppConfig config;
-        readonly MimoAsrClient asr;
+        readonly DeepSeekAsrClient asr;
         readonly MicCapture mic = new MicCapture();
         readonly RawKeyMonitor monitor;
         readonly TextBox text;
         readonly Label status;
         readonly Button talkButton;
         readonly List<byte[]> recorded = new List<byte[]>();
-        // ---- segmented "streaming" recognition (MiMo is one-shot per call,
+        // ---- segmented "streaming" recognition (DeepSeek ASR is one-shot per call,
         // so we cut on silence / length and show text as segments complete) ----
         const int SpeechRms = 200;          // quiet-mic friendly (was 350)
         const int SilenceFlushMs = 500;     // natural breath pauses trigger a cut
@@ -1385,7 +1453,7 @@ namespace Voice2Txt
             AppLog.Log("MainForm: ctor start");
             this.config = config;
             this.monitor = monitor;
-            this.asr = new MimoAsrClient(config);
+            this.asr = new DeepSeekAsrClient(config);
 
             Text = "Voice2Txt — 长按 " + monitor.Combo.Display + " 说话";
             Icon = AppIcon.Get();
@@ -2034,7 +2102,7 @@ namespace Voice2Txt
             Application.SetCompatibleTextRenderingDefault(false);
             AppConfig config = AppConfig.Load();
             AppLog.Log("config loaded: key=" + (config.ApiKey.Length > 0 ? "yes" : "NO")
-                + " hotkey=" + config.Hotkey + " model=" + config.Model);
+                + " hotkey=" + config.Hotkey + " endpoint=" + config.ResolveBaseUrl());
             if (config.ApiKey.Trim().Length == 0)
             {
                 using (SettingsForm form = new SettingsForm(config, new RawKeyMonitor()))
