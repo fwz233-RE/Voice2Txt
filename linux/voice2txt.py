@@ -1971,11 +1971,12 @@ class HotkeyMonitor:
     HOLD_MS = 250
     CAPTURE_TIMEOUT_S = 8
 
-    def __init__(self, x11, on_press, on_release, on_active_change=None):
+    def __init__(self, x11, on_press, on_release, on_active_change=None, on_tap=None):
         self.x11 = x11
         self.on_press = on_press
         self.on_release = on_release
         self.on_active_change = on_active_change
+        self.on_tap = on_tap
         self.spec = HotkeySet("F3")
         self.down = set()
         self.combo_down = False
@@ -2097,10 +2098,13 @@ class HotkeyMonitor:
                 self._hold_source = GLib.timeout_add(self.HOLD_MS, self._hold_fired)
         elif not now and self.combo_down:
             self.combo_down = False
+            was_pending_hold = self._hold_source is not None
             self._cancel_hold()
             if self.talking:
                 self.talking = False
                 self.on_release()
+            elif was_pending_hold and self.on_tap is not None:
+                self.on_tap()
 
     def _hold_fired(self):
         self._hold_source = None
@@ -3088,6 +3092,7 @@ class App:
             on_press=self._on_talk_press,
             on_release=self._on_talk_release,
             on_active_change=self._on_active_window,
+            on_tap=self._on_talk_tap,
         )
         self.monitor.set_hotkey(config.hotkey)
         clear_xfce_shortcut_conflicts(self.x11, self.monitor.spec)
@@ -3096,7 +3101,7 @@ class App:
         self.main_window.realize()
         self._pending_hide = False
         self.set_status(
-            "就绪 — 长按 %s 说话（点按无效），或按住「按住说话」按钮"
+            "就绪 — 长按 %s 说话，短按打开截图工具，或按住「按住说话」按钮"
             % self.monitor.spec.display
         )
 
@@ -3404,6 +3409,25 @@ class App:
             return
         self._paste_timestamp = self.monitor.last_raw_time or 0
         self._stop_session()
+
+    def _on_talk_tap(self):
+        if self._settings_open or self.session_by_hotkey or self._button_session:
+            return
+        exe = shutil.which("xfce4-screenshooter")
+        if not exe:
+            log("tap: xfce4-screenshooter not found")
+            return
+        try:
+            subprocess.Popen(
+                [exe],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            log("tap: launched xfce4-screenshooter")
+        except Exception as exc:
+            log("tap: failed to launch xfce4-screenshooter: %s" % exc)
 
     def start_button_session(self):
         if not self.config.api_key.strip():
