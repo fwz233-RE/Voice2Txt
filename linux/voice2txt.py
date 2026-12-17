@@ -18,6 +18,7 @@ import glob
 import json
 import math
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -31,10 +32,12 @@ import urllib.request
 import uuid
 import warnings
 from ctypes import (
+    CFUNCTYPE,
     POINTER,
     Structure,
     Union,
     byref,
+    c_byte,
     c_char_p,
     c_int,
     c_long,
@@ -908,15 +911,69 @@ class HotkeySet:
         return False
 
 
+def clear_xfce_shortcut_conflicts(x11, spec):
+    """Remove XFCE global shortcut bindings for our bare hotkey keys.
+
+    On MacBook keyboards F3 emits XF86LaunchA, which XFCE binds to
+    `xfce4-screenshooter -f -c`. While the key is held for voice input, key
+    auto-repeat makes XFCE spawn screenshooter repeatedly; each run takes a
+    screenshot and claims the clipboard, clobbering the recognized text and
+    breaking paste. Remove only the conflicting custom binding for the key.
+    """
+    exe = shutil.which("xfconf-query")
+    if not exe:
+        return
+    for combo in spec.alternates:
+        if not combo.key_token or combo.mods:
+            continue
+        ks = keysym_for_token(x11, combo.key_token)
+        name = x11.keysym_to_name(ks) if ks else ""
+        if not name:
+            continue
+        prop = "/commands/custom/" + name
+        try:
+            cur = subprocess.run(
+                [exe, "-c", "xfce4-keyboard-shortcuts", "-p", prop, "-v"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if cur.returncode != 0:
+                continue
+            value = cur.stdout.strip()
+            if not value:
+                continue
+            rem = subprocess.run(
+                [exe, "-c", "xfce4-keyboard-shortcuts", "-p", prop, "-r"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if rem.returncode == 0:
+                log("xfce: removed conflicting shortcut %s = %s" % (name, value))
+            else:
+                log(
+                    "xfce: failed to remove shortcut %s: %s"
+                    % (name, rem.stderr.strip())
+                )
+        except Exception as exc:
+            log("xfce: shortcut check failed: %s" % exc)
+
+
 # ----------------------------------------------------------------------
 # X11 / XInput2 / XTest via ctypes
 # ----------------------------------------------------------------------
 GENERIC_EVENT = 35
 PROPERTY_NOTIFY = 28
+SELECTION_CLEAR = 29
+SELECTION_REQUEST = 30
+SELECTION_NOTIFY = 31
 CLIENT_MESSAGE = 33
 XI_RAW_KEY_PRESS = 13
 XI_RAW_KEY_RELEASE = 14
 PROPERTY_CHANGE_MASK = 1 << 22
+XA_ATOM = 4
+XA_CARDINAL = 6
 XA_WINDOW = 33
 
 
@@ -989,11 +1046,75 @@ class XClientMessageEvent(Structure):
     ]
 
 
+class XSelectionRequestEvent(Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("pad0", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("pad1", c_int),
+        ("display", c_void_p),
+        ("owner", c_ulong),
+        ("requestor", c_ulong),
+        ("selection", c_ulong),
+        ("target", c_ulong),
+        ("property", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XSelectionEvent(Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("pad0", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("pad1", c_int),
+        ("display", c_void_p),
+        ("requestor", c_ulong),
+        ("selection", c_ulong),
+        ("target", c_ulong),
+        ("property", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XResClientIdSpec(Structure):
+    _fields_ = [("client", c_ulong), ("mask", c_ulong)]
+
+
+class XResClientIdValue(Structure):
+    _fields_ = [
+        ("spec", c_ulong),
+        ("type", c_ulong),
+        ("length", c_ulong),
+        ("value", POINTER(c_ubyte)),
+    ]
+
+
+class XSelectionClearEvent(Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("pad0", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("pad1", c_int),
+        ("display", c_void_p),
+        ("window", c_ulong),
+        ("atom", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
 class _XEventUnion(Union):
     _fields_ = [
+        ("type", c_int),
         ("cookie", XGenericEventCookie),
         ("property", XPropertyEvent),
         ("client", XClientMessageEvent),
+        ("selection_request", XSelectionRequestEvent),
+        ("selection", XSelectionEvent),
+        ("selection_clear", XSelectionClearEvent),
         ("pad", c_long * 24),
     ]
 
@@ -1005,6 +1126,18 @@ class XEvent(Structure):
 assert sizeof(XEvent) == 192, "unexpected XEvent size: %d" % sizeof(XEvent)
 assert sizeof(XGenericEventCookie) == 56
 assert sizeof(XClientMessageEvent) == 96
+assert sizeof(XSelectionRequestEvent) == 80
+assert sizeof(XSelectionEvent) == 72
+assert sizeof(XSelectionClearEvent) == 56
+
+XErrorHandler = CFUNCTYPE(c_int, c_void_p, c_void_p)
+
+
+def _ignore_x_error(_display, _event):
+    return 0
+
+
+_X_ERROR_HANDLER = XErrorHandler(_ignore_x_error)
 
 
 class X11:
@@ -1026,6 +1159,11 @@ class X11:
         self._mod_keycodes = None
         self._raw_selected = False
         self._prop_selected = False
+        self.last_raw_time = 0
+        try:
+            self.xlib.XSetErrorHandler(_X_ERROR_HANDLER)
+        except Exception:
+            pass
         try:
             self.xlib.XkbSetDetectableAutoRepeat(self.dpy, 1, None)
         except Exception:
@@ -1053,6 +1191,8 @@ class X11:
         X.XFlush.argtypes = [c_void_p]
         X.XStringToKeysym.restype = c_ulong
         X.XStringToKeysym.argtypes = [c_char_p]
+        X.XKeysymToString.restype = c_void_p
+        X.XKeysymToString.argtypes = [c_ulong]
         X.XKeysymToKeycode.restype = c_ubyte
         X.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
         X.XInternAtom.restype = c_ulong
@@ -1082,6 +1222,21 @@ class X11:
         X.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, POINTER(XEvent)]
         X.XkbSetDetectableAutoRepeat.restype = c_int
         X.XkbSetDetectableAutoRepeat.argtypes = [c_void_p, c_int, c_void_p]
+        X.XSetErrorHandler.restype = c_void_p
+        X.XSetErrorHandler.argtypes = [XErrorHandler]
+        X.XQueryTree.restype = c_int
+        X.XQueryTree.argtypes = [
+            c_void_p,
+            c_ulong,
+            POINTER(c_ulong),
+            POINTER(c_ulong),
+            POINTER(POINTER(c_ulong)),
+            POINTER(c_uint),
+        ]
+        X.XSetInputFocus.restype = c_int
+        X.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
+        X.XGetWindowAttributes.restype = c_int
+        X.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, c_void_p]
 
         self.xi.XISelectEvents.restype = c_int
         self.xi.XISelectEvents.argtypes = [
@@ -1108,6 +1263,14 @@ class X11:
         if not keysym:
             return 0
         return int(self.xlib.XKeysymToKeycode(self.dpy, keysym))
+
+    def keysym_to_name(self, keysym):
+        if not keysym:
+            return ""
+        ptr = self.xlib.XKeysymToString(keysym)
+        if not ptr:
+            return ""
+        return ctypes.string_at(ptr).decode("ascii", "replace")
 
     def connection_number(self):
         return int(self.xlib.XConnectionNumber(self.dpy))
@@ -1156,6 +1319,7 @@ class X11:
                         evtype = ev.u.cookie.evtype
                         if evtype in (XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE):
                             raw = cast(ev.u.cookie.data, POINTER(XIRawEvent)).contents
+                            self.last_raw_time = int(raw.time)
                             handler("raw", evtype, int(raw.detail))
                     finally:
                         self.xlib.XFreeEventData(self.dpy, byref(ev.u.cookie))
@@ -1209,7 +1373,107 @@ class X11:
         finally:
             self.xlib.XFree(prop)
 
-    def activate_window(self, xid):
+    def parent_window(self, xid):
+        if not xid:
+            return 0
+        root = c_ulong(0)
+        parent = c_ulong(0)
+        children = POINTER(c_ulong)()
+        nchildren = c_uint(0)
+        r = self.xlib.XQueryTree(
+            self.dpy,
+            xid,
+            byref(root),
+            byref(parent),
+            byref(children),
+            byref(nchildren),
+        )
+        if children:
+            self.xlib.XFree(children)
+        if r == 0:
+            return 0
+        return int(parent.value)
+
+    def is_window_ancestor(self, ancestor, window):
+        if not ancestor or not window:
+            return False
+        w = window
+        for _ in range(64):
+            if w == ancestor:
+                return True
+            if not w or w == self.root:
+                return False
+            parent = self.parent_window(w)
+            if not parent or parent == w:
+                return False
+            w = parent
+        return False
+
+    def focus_belongs_to(self, target):
+        if not target:
+            return False
+        focus = self.get_input_focus()
+        if focus in (0, 1):  # None or PointerRoot
+            return False
+        return self.is_window_ancestor(target, focus)
+
+    def set_input_focus(self, xid, timestamp=0):
+        if not xid:
+            return
+        # RevertToParent = 2
+        self.xlib.XSetInputFocus(self.dpy, xid, 2, timestamp)
+        self.xlib.XSync(self.dpy, 0)
+
+    def window_exists(self, xid):
+        if not xid:
+            return False
+        buf = (c_byte * 256)()
+        r = self.xlib.XGetWindowAttributes(self.dpy, xid, cast(buf, c_void_p))
+        self.xlib.XSync(self.dpy, 0)
+        return r != 0
+
+    def _get_property_cardinal(self, window, name):
+        atom = self.atom(name)
+        actual_type = c_ulong(0)
+        actual_format = c_int(0)
+        nitems = c_ulong(0)
+        bytes_after = c_ulong(0)
+        prop = c_void_p()
+        r = self.xlib.XGetWindowProperty(
+            self.dpy,
+            window,
+            atom,
+            0,
+            1,
+            0,
+            0,  # AnyPropertyType
+            byref(actual_type),
+            byref(actual_format),
+            byref(nitems),
+            byref(bytes_after),
+            byref(prop),
+        )
+        if r != 0 or not prop.value:
+            return 0
+        try:
+            if nitems.value < 1 or actual_format.value != 32:
+                return 0
+            return int(cast(prop, POINTER(c_ulong))[0])
+        finally:
+            self.xlib.XFree(prop)
+
+    def window_pid(self, xid):
+        w = xid
+        for _ in range(32):
+            if not w or w == self.root:
+                break
+            pid = self._get_property_cardinal(w, "_NET_WM_PID")
+            if pid:
+                return pid
+            w = self.parent_window(w)
+        return 0
+
+    def activate_window(self, xid, timestamp=0):
         if not xid:
             return
         ev = XEvent()
@@ -1224,7 +1488,7 @@ class X11:
         for i in range(5):
             c.data[i] = 0
         c.data[0] = 2  # source indication: pager
-        c.data[1] = 0  # CurrentTime
+        c.data[1] = int(timestamp or 0)
         mask = (1 << 20) | (1 << 19)  # SubstructureRedirect | SubstructureNotify
         self.xlib.XSendEvent(self.dpy, self.root, 0, mask, byref(ev))
         self.xlib.XSync(self.dpy, 0)
@@ -1248,6 +1512,459 @@ class X11:
             except Exception:
                 pass
             self.dpy = None
+
+
+class ClipboardOwner:
+    """Owns the X11 CLIPBOARD selection on a dedicated connection/thread.
+
+    Serving clipboard requests on its own X connection keeps paste working
+    even while the GTK main loop is busy, and every request is reported so
+    the app can verify that a paste keystroke actually reached the target
+    application instead of guessing by timing.
+    """
+
+    TEXT_TARGETS = (
+        "UTF8_STRING",
+        "TEXT",
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "text/plain",
+        "STRING",
+    )
+    ATOM_NAMES = (
+        "CLIPBOARD",
+        "TARGETS",
+        "UTF8_STRING",
+        "TEXT",
+        "STRING",
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "text/plain",
+        "_NET_WM_PID",
+    )
+
+    def __init__(self, on_request=None):
+        self._on_request = on_request
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending = None
+        self._seq = 0
+        self._done_seq = 0
+        self._owner_ok = False
+        self._text = b""
+        self._stop = False
+        self._ready = threading.Event()
+        self._error = None
+        self._pipe_r, self._pipe_w = os.pipe()
+        self._thread = threading.Thread(
+            target=self._run, name="v2t-clipboard", daemon=True
+        )
+        self._thread.start()
+        if not self._ready.wait(3.0):
+            raise RuntimeError("clipboard thread did not start")
+        if self._error is not None:
+            raise RuntimeError(str(self._error))
+
+    def _run(self):
+        xlib = ctypes.CDLL("libX11.so.6")
+        try:
+            self._setup(xlib)
+            self._ready.set()
+            self._loop()
+        except Exception as exc:
+            self._error = exc
+            self._ready.set()
+        finally:
+            dpy = getattr(self, "_dpy", None)
+            if dpy:
+                try:
+                    xlib.XCloseDisplay(dpy)
+                except Exception:
+                    pass
+            self._ready.set()
+
+    def _setup(self, xlib):
+        X = xlib
+        X.XOpenDisplay.restype = c_void_p
+        X.XOpenDisplay.argtypes = [c_char_p]
+        X.XCloseDisplay.argtypes = [c_void_p]
+        X.XDefaultRootWindow.restype = c_ulong
+        X.XDefaultRootWindow.argtypes = [c_void_p]
+        X.XCreateSimpleWindow.restype = c_ulong
+        X.XCreateSimpleWindow.argtypes = [
+            c_void_p,
+            c_ulong,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_uint,
+            c_ulong,
+            c_ulong,
+        ]
+        X.XInternAtom.restype = c_ulong
+        X.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+        X.XGetAtomName.restype = c_void_p
+        X.XGetAtomName.argtypes = [c_void_p, c_ulong]
+        X.XSetSelectionOwner.restype = c_int
+        X.XSetSelectionOwner.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
+        X.XGetSelectionOwner.restype = c_ulong
+        X.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
+        X.XChangeProperty.restype = c_int
+        X.XChangeProperty.argtypes = [
+            c_void_p,
+            c_ulong,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            c_void_p,
+            c_int,
+        ]
+        X.XSendEvent.restype = c_int
+        X.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, POINTER(XEvent)]
+        X.XFlush.restype = c_int
+        X.XFlush.argtypes = [c_void_p]
+        X.XSync.restype = c_int
+        X.XSync.argtypes = [c_void_p, c_int]
+        X.XPending.restype = c_int
+        X.XPending.argtypes = [c_void_p]
+        X.XNextEvent.restype = c_int
+        X.XNextEvent.argtypes = [c_void_p, POINTER(XEvent)]
+        X.XConnectionNumber.restype = c_int
+        X.XConnectionNumber.argtypes = [c_void_p]
+        X.XFree.restype = c_int
+        X.XFree.argtypes = [c_void_p]
+        X.XQueryTree.restype = c_int
+        X.XQueryTree.argtypes = [
+            c_void_p,
+            c_ulong,
+            POINTER(c_ulong),
+            POINTER(c_ulong),
+            POINTER(POINTER(c_ulong)),
+            POINTER(c_uint),
+        ]
+        X.XGetWindowProperty.restype = c_int
+        X.XGetWindowProperty.argtypes = [
+            c_void_p,
+            c_ulong,
+            c_ulong,
+            c_long,
+            c_long,
+            c_int,
+            c_ulong,
+            POINTER(c_ulong),
+            POINTER(c_int),
+            POINTER(c_ulong),
+            POINTER(c_ulong),
+            POINTER(c_void_p),
+        ]
+        X.XSetErrorHandler.restype = c_void_p
+        X.XSetErrorHandler.argtypes = [XErrorHandler]
+        try:
+            X.XSetErrorHandler(_X_ERROR_HANDLER)
+        except Exception:
+            pass
+
+        dpy = X.XOpenDisplay(None)
+        if not dpy:
+            raise RuntimeError("无法打开 X11 显示")
+        root = X.XDefaultRootWindow(dpy)
+        win = X.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0)
+        atoms = {}
+        for name in self.ATOM_NAMES:
+            atoms[name] = int(X.XInternAtom(dpy, name.encode("ascii"), 0))
+        self._xlib = X
+        self._dpy = dpy
+        self._root = root
+        self._win = int(win)
+        self._atoms = atoms
+        self._names = {v: k for k, v in atoms.items()}
+        self._xres = None
+        try:
+            xres = ctypes.CDLL("libXRes.so.1")
+            xres.XResQueryClientIds.restype = c_int
+            xres.XResQueryClientIds.argtypes = [
+                c_void_p,
+                c_ulong,
+                POINTER(XResClientIdSpec),
+                POINTER(c_ulong),
+                POINTER(POINTER(XResClientIdValue)),
+            ]
+            xres.XResClientIdsDestroy.restype = None
+            xres.XResClientIdsDestroy.argtypes = [
+                c_ulong,
+                POINTER(XResClientIdValue),
+            ]
+            self._xres = xres
+        except Exception:
+            self._xres = None
+
+    def _loop(self):
+        X = self._xlib
+        xfd = int(X.XConnectionNumber(self._dpy))
+        while True:
+            with self._lock:
+                if self._stop:
+                    break
+            try:
+                readable, _, _ = select.select([xfd, self._pipe_r], [], [], 0.5)
+            except (InterruptedError, OSError):
+                continue
+            if self._pipe_r in readable:
+                try:
+                    os.read(self._pipe_r, 4096)
+                except OSError:
+                    pass
+            self._flush_pending()
+            while X.XPending(self._dpy) > 0:
+                ev = XEvent()
+                X.XNextEvent(self._dpy, byref(ev))
+                etype = ev.u.type
+                if etype == SELECTION_REQUEST:
+                    self._serve(ev.u.selection_request)
+                elif etype == SELECTION_CLEAR:
+                    with self._lock:
+                        was_owner = self._owner_ok
+                        self._owner_ok = False
+                    if was_owner:
+                        log("clipboard: ownership lost")
+
+    def _flush_pending(self):
+        with self._lock:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
+            return
+        data, seq = pending
+        self._text = data
+        clip = self._atoms["CLIPBOARD"]
+        self._xlib.XSetSelectionOwner(self._dpy, clip, self._win, 0)
+        self._xlib.XSync(self._dpy, 0)
+        owner = int(self._xlib.XGetSelectionOwner(self._dpy, clip))
+        ok = owner == self._win
+        with self._cond:
+            self._owner_ok = ok
+            self._done_seq = seq
+            self._cond.notify_all()
+
+    def set_text(self, text):
+        data = (text or "").encode("utf-8")
+        with self._cond:
+            if self._stop:
+                return False
+            self._seq += 1
+            seq = self._seq
+            self._pending = (data, seq)
+        try:
+            os.write(self._pipe_w, b"x")
+        except OSError:
+            pass
+        with self._cond:
+            deadline = time.monotonic() + 1.0
+            while self._done_seq < seq and not self._stop:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            return self._done_seq >= seq and self._owner_ok
+
+    def owns(self):
+        with self._lock:
+            return self._owner_ok
+
+    def text(self):
+        with self._lock:
+            return self._text.decode("utf-8", "replace")
+
+    def _atom_name(self, atom):
+        name = self._names.get(atom)
+        if name is not None:
+            return name
+        ptr = self._xlib.XGetAtomName(self._dpy, atom)
+        if not ptr:
+            return ""
+        try:
+            name = ctypes.string_at(ptr).decode("ascii", "replace")
+        finally:
+            self._xlib.XFree(ptr)
+        self._names[atom] = name
+        return name
+
+    def _get_cardinal(self, window, atom):
+        actual_type = c_ulong(0)
+        actual_format = c_int(0)
+        nitems = c_ulong(0)
+        bytes_after = c_ulong(0)
+        prop = c_void_p()
+        r = self._xlib.XGetWindowProperty(
+            self._dpy,
+            window,
+            atom,
+            0,
+            1,
+            0,
+            0,
+            byref(actual_type),
+            byref(actual_format),
+            byref(nitems),
+            byref(bytes_after),
+            byref(prop),
+        )
+        if r != 0 or not prop.value:
+            return 0
+        try:
+            if nitems.value < 1 or actual_format.value != 32:
+                return 0
+            return int(cast(prop, POINTER(c_ulong))[0])
+        finally:
+            self._xlib.XFree(prop)
+
+    def _res_pid(self, window):
+        if self._xres is None:
+            return 0
+        try:
+            spec = XResClientIdSpec(int(window), 2)  # XRES_CLIENT_ID_PID_MASK
+            n = c_ulong(0)
+            vals = POINTER(XResClientIdValue)()
+            self._xres.XResQueryClientIds(
+                self._dpy, 1, byref(spec), byref(n), byref(vals)
+            )
+            pid = 0
+            if vals and n.value:
+                for i in range(n.value):
+                    val = vals[i]
+                    if val.type == 2 and val.length >= 4 and val.value:
+                        raw = bytes(bytearray(val.value[j] for j in range(4)))
+                        pid = int.from_bytes(raw, "little")
+                        break
+                self._xres.XResClientIdsDestroy(n, vals)
+            return pid
+        except Exception:
+            return 0
+
+    def _pid_for_window(self, window):
+        pid = self._res_pid(window)
+        if pid:
+            return pid
+        pid_atom = self._atoms.get("_NET_WM_PID", 0)
+        w = int(window)
+        for _ in range(32):
+            if not w or w == self._root:
+                break
+            if pid_atom:
+                pid = self._get_cardinal(w, pid_atom)
+                if pid:
+                    return pid
+            root = c_ulong(0)
+            parent = c_ulong(0)
+            children = POINTER(c_ulong)()
+            nchildren = c_uint(0)
+            r = self._xlib.XQueryTree(
+                self._dpy,
+                w,
+                byref(root),
+                byref(parent),
+                byref(children),
+                byref(nchildren),
+            )
+            if children:
+                self._xlib.XFree(children)
+            if r == 0 or not parent.value:
+                break
+            w = int(parent.value)
+        return 0
+
+    def _serve(self, ev):
+        requestor = int(ev.requestor)
+        selection = int(ev.selection)
+        target = int(ev.target)
+        prop = int(ev.property) or target
+        ok = False
+        clip = self._atoms["CLIPBOARD"]
+        if selection == clip and requestor:
+            try:
+                if target == self._atoms["TARGETS"]:
+                    names = ("TARGETS",) + self.TEXT_TARGETS
+                    atoms = [self._atoms[n] for n in names]
+                    arr = (c_long * len(atoms))(*atoms)
+                    self._xlib.XChangeProperty(
+                        self._dpy,
+                        requestor,
+                        prop,
+                        XA_ATOM,
+                        32,
+                        0,
+                        cast(arr, c_void_p),
+                        len(atoms),
+                    )
+                    ok = True
+                else:
+                    name = self._atom_name(target)
+                    if name in self.TEXT_TARGETS:
+                        data = self._text
+                        if name == "STRING":
+                            data = data.decode("utf-8", "replace").encode(
+                                "latin-1", "replace"
+                            )
+                        self._xlib.XChangeProperty(
+                            self._dpy,
+                            requestor,
+                            prop,
+                            target,
+                            8,
+                            0,
+                            c_char_p(data),
+                            len(data),
+                        )
+                        ok = True
+            except Exception as exc:
+                log("clipboard serve failed: %s" % exc)
+                ok = False
+        notify = XEvent()
+        n = notify.u.selection
+        n.type = SELECTION_NOTIFY
+        n.send_event = 1
+        n.display = self._dpy
+        n.requestor = requestor
+        n.selection = selection
+        n.target = target
+        n.property = prop if ok else 0
+        n.time = int(ev.time)
+        if requestor:
+            self._xlib.XSendEvent(self._dpy, requestor, 0, 0, byref(notify))
+        self._xlib.XFlush(self._dpy)
+        if ok:
+            pid = self._pid_for_window(requestor)
+            info = {
+                "pid": pid,
+                "requestor": requestor,
+                "target": self._atom_name(target),
+                "ok": ok,
+                "when": time.monotonic(),
+            }
+            cb = self._on_request
+            if cb is not None:
+                try:
+                    cb(info)
+                except Exception as exc:
+                    log("clipboard callback failed: %s" % exc)
+
+    def close(self):
+        with self._lock:
+            self._stop = True
+        try:
+            os.write(self._pipe_w, b"x")
+        except OSError:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        for fd in (self._pipe_r, self._pipe_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._pipe_r = self._pipe_w = -1
 
 
 class HotkeyMonitor:
@@ -1274,6 +1991,7 @@ class HotkeyMonitor:
         except Exception:
             self.keymap = Gdk.Keymap.get_default()
         self.watch_id = None
+        self.last_raw_time = 0
 
     def start(self):
         self.x11.select_raw_key_events()
@@ -1310,6 +2028,7 @@ class HotkeyMonitor:
 
     def _handle_event(self, kind, evtype, keycode):
         if kind == "raw":
+            self.last_raw_time = self.x11.last_raw_time
             if evtype == XI_RAW_KEY_PRESS:
                 self._key_down(keycode)
             elif evtype == XI_RAW_KEY_RELEASE:
@@ -1763,10 +2482,45 @@ class StatusNotifierItem(dbus.service.Object if dbus is not None else object):
             pass
 
 
+_CLIPBOARD_OWNER = None
+_CLIPBOARD_OWNER_FAILED = False
+_CLIPBOARD_REQUEST_CALLBACK = None
+
+
+def _get_clipboard_owner():
+    global _CLIPBOARD_OWNER, _CLIPBOARD_OWNER_FAILED
+    if _CLIPBOARD_OWNER is None and not _CLIPBOARD_OWNER_FAILED:
+        def dispatch(info):
+            cb = _CLIPBOARD_REQUEST_CALLBACK
+            if cb is not None:
+                try:
+                    cb(info)
+                except Exception as exc:
+                    log("clipboard callback dispatch failed: %s" % exc)
+
+        try:
+            _CLIPBOARD_OWNER = ClipboardOwner(on_request=dispatch)
+        except Exception as exc:
+            log("clipboard owner unavailable: %s" % exc)
+            _CLIPBOARD_OWNER_FAILED = True
+    return _CLIPBOARD_OWNER
+
+
 def _clipboard_set(text):
+    owner = _get_clipboard_owner()
+    if owner is not None:
+        try:
+            if owner.set_text(text):
+                return True
+        except Exception as exc:
+            log("clipboard owner set failed: %s" % exc)
     try:
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
+        try:
+            Gdk.Display.get_default().sync()
+        except Exception:
+            pass
         return True
     except Exception as exc:
         log("clipboard set failed: %s" % exc)
@@ -1777,6 +2531,7 @@ class MainWindow(Gtk.Window):
     def __init__(self, app):
         super().__init__(title="Voice2Txt")
         self.app = app
+        self.is_talk_panel = False
         self.set_name("v2t-main")
         self.set_default_size(620, 420)
         self.set_size_request(520, 360)
@@ -1902,6 +2657,7 @@ class MainWindow(Gtk.Window):
     def show_as_talk_panel(self):
         # Non-activating, always-on-top panel: the real app page shown while
         # holding the hotkey, without stealing focus from the target window.
+        self.is_talk_panel = True
         self.set_accept_focus(False)
         self.set_focus_on_map(False)
         self.set_skip_taskbar_hint(True)
@@ -1911,6 +2667,7 @@ class MainWindow(Gtk.Window):
         self.show_all()
 
     def show_normal(self):
+        self.is_talk_panel = False
         self.set_accept_focus(True)
         self.set_focus_on_map(True)
         self.set_skip_taskbar_hint(False)
@@ -2198,6 +2955,21 @@ class App:
         self._button_session = False
         self._live_text = ""
         self._settings_open = False
+        self._paste_pid = 0
+        self._paste_seq = 0
+        self._paste_waiting = False
+        self._paste_keys_sent = False
+        self._paste_keys_sent_at = 0.0
+        self._paste_confirmed = False
+        self._paste_attempts = 0
+        self._paste_used_insert = False
+        self._paste_timestamp = 0
+        self._paste_suffix = ""
+        self._clipboard_text = ""
+        self._bounce_hints = None
+
+        global _CLIPBOARD_REQUEST_CALLBACK
+        _CLIPBOARD_REQUEST_CALLBACK = self._clipboard_request_from_thread
 
         self.x11 = X11()
         self.monitor = HotkeyMonitor(
@@ -2207,6 +2979,7 @@ class App:
             on_active_change=self._on_active_window,
         )
         self.monitor.set_hotkey(config.hotkey)
+        clear_xfce_shortcut_conflicts(self.x11, self.monitor.spec)
 
         self.main_window = MainWindow(self)
         self.main_window.realize()
@@ -2423,6 +3196,7 @@ class App:
             if response == Gtk.ResponseType.OK:
                 dialog.save()
                 self.monitor.set_hotkey(self.config.hotkey)
+                clear_xfce_shortcut_conflicts(self.x11, self.monitor.spec)
                 self._update_title()
                 self.set_status("设置已保存")
             dialog.destroy()
@@ -2479,13 +3253,15 @@ class App:
             return
         history_append(full)
         suffix = "（%d 段识别失败）" % errors if errors > 0 else ""
+        self._paste_suffix = suffix
         if self.config.auto_paste:
+            self._clipboard_text = full
             if not _clipboard_set(full):
                 self.set_status("识别完成（剪贴板写入失败）" + suffix)
                 self._schedule_hide_panel(1200)
                 return
             if self._do_paste():
-                self.set_status("已识别并粘贴" + suffix)
+                self.set_status("正在粘贴" + suffix)
             else:
                 self.set_status("已识别（点击目标窗口后按「再次插入」）" + suffix)
                 self._schedule_hide_panel(1200)
@@ -2500,11 +3276,13 @@ class App:
             self.show_main()
             self.open_settings()
             return
+        self._cancel_paste_tracking()
         log("talk press: active=%s hotkey=%s" % (hex(self.x11.get_active_window() or 0), self.monitor.spec.display))
         self._on_active_window(self.x11.get_active_window())
         self.session_by_hotkey = True
         self._button_session = False
         self._live_text = ""
+        self._paste_timestamp = 0
         self.main_window.set_title("Voice2Txt — 正在说话")
         self.main_window.show_as_talk_panel()
         self.main_window.set_recording(True)
@@ -2513,6 +3291,7 @@ class App:
     def _on_talk_release(self):
         if not self.session_by_hotkey:
             return
+        self._paste_timestamp = self.monitor.last_raw_time or 0
         self._stop_session()
 
     def start_button_session(self):
@@ -2522,6 +3301,7 @@ class App:
             return
         if self.session_by_hotkey:
             return
+        self._cancel_paste_tracking()
         self._button_session = True
         self._live_text = ""
         self._start_session()
@@ -2547,87 +3327,446 @@ class App:
         self.main_window.set_recording(False)
         self.engine.stop()
 
-    def _do_paste(self):
-        active = self.x11.get_active_window()
-        own = active == 0 or self._is_own_window(active)
-        target = self.paste_target
-        log("paste: active=%s own=%s target=%s" % (hex(active or 0), own, hex(target or 0)))
-        if target:
-            if active == target:
-                # XFCE treats _NET_ACTIVE_WINDOW for the already-active window as
-                # a no-op. Bounce focus through our panel first so the target app
-                # receives a real FocusIn and restores its text-input focus.
-                own_xid = 0
-                try:
-                    gw = self.main_window.get_window()
-                    if gw is not None:
-                        own_xid = int(gw.get_xid())
-                except Exception:
-                    pass
-                if own_xid:
-                    log("paste: bounce own=%s focus=%s" % (hex(own_xid), hex(self.x11.get_input_focus() or 0)))
-                    self.main_window.set_accept_focus(True)
-                    self.main_window.set_focus_on_map(True)
-                    try:
-                        self.main_window.present_with_time(Gdk.CURRENT_TIME)
-                    except Exception:
-                        self.main_window.present()
-                    try:
-                        self.main_window.get_display().sync()
-                    except Exception:
-                        pass
+    def _clipboard_request_from_thread(self, info):
+        GLib.idle_add(self._on_clipboard_request, info)
 
-                    def refocus_and_paste():
-                        log("paste: bounce back target=%s active=%s focus=%s" % (
-                            hex(target), hex(self.x11.get_active_window() or 0),
-                            hex(self.x11.get_input_focus() or 0)))
-                        self.x11.activate_window(target)
-                        GLib.timeout_add(260, self._paste_ctrl_down)
-                        return False
+    def _on_clipboard_request(self, info):
+        pid = int(info.get("pid") or 0)
+        requestor = int(info.get("requestor") or 0)
+        log(
+            "clipboard: request pid=%s requestor=%s target=%s"
+            % (pid, hex(requestor), info.get("target") or "")
+        )
+        if not self._paste_waiting or not self._paste_keys_sent:
+            return
+        if pid == os.getpid():
+            return
+        # Ignore clipboard monitors/probes that fetched the selection when we
+        # claimed it (before the paste keystroke could have reached the app).
+        when = float(info.get("when") or 0)
+        if when and when < self._paste_keys_sent_at + 0.010:
+            log("paste: ignored clipboard probe before key delivery")
+            return
+        if self._paste_pid and pid and pid != self._paste_pid:
+            log(
+                "paste: ignored clipboard request from unrelated pid=%s (target pid=%s)"
+                % (pid, self._paste_pid)
+            )
+            return
+        if self._paste_confirmed:
+            return
+        self._paste_confirmed = True
+        self._paste_waiting = False
+        log(
+            "paste: confirmed — target requested clipboard (pid=%s)"
+            % (pid or self._paste_pid)
+        )
+        self.set_status("已识别并粘贴" + self._paste_suffix)
+        if self._pending_hide:
+            self._schedule_hide_panel(160)
 
-                    GLib.timeout_add(140, refocus_and_paste)
-                    return True
-            self.x11.activate_window(target)
-            GLib.timeout_add(260, self._paste_ctrl_down)
-            return True
-        if own:
+    def _focus_on(self, xid):
+        try:
+            return self.x11.focus_belongs_to(xid)
+        except Exception:
             return False
-        GLib.timeout_add(60, self._paste_ctrl_down)
+
+    def _poll_focus(self, xid, seq, timeout_ms, done):
+        if seq != self._paste_seq:
+            return
+        if self._focus_on(xid):
+            done(True)
+            return
+        deadline = time.monotonic() + timeout_ms / 1000.0
+
+        def tick():
+            if seq != self._paste_seq:
+                return False
+            if self._focus_on(xid):
+                done(True)
+                return False
+            if time.monotonic() >= deadline:
+                done(False)
+                return False
+            return True
+
+        GLib.timeout_add(20, tick)
+
+    def _cancel_paste_tracking(self):
+        self._paste_seq += 1
+        self._paste_waiting = False
+        self._paste_keys_sent = False
+        self._paste_keys_sent_at = 0.0
+        self._paste_confirmed = False
+        self._restore_panel_hints()
+
+    def _save_and_set_focusable(self, focusable):
+        if focusable:
+            self._bounce_hints = (
+                self.main_window.get_accept_focus(),
+                self.main_window.get_focus_on_map(),
+            )
+            self.main_window.set_accept_focus(True)
+            self.main_window.set_focus_on_map(True)
+            try:
+                self.main_window.get_display().sync()
+            except Exception:
+                pass
+
+    def _restore_panel_hints(self):
+        hints = self._bounce_hints
+        self._bounce_hints = None
+        if not hints:
+            return
+        try:
+            self.main_window.set_accept_focus(bool(hints[0]))
+            self.main_window.set_focus_on_map(bool(hints[1]))
+            self.main_window.get_display().sync()
+        except Exception:
+            pass
+
+    def _ensure_clipboard_owned(self):
+        if not self._clipboard_text:
+            return
+        owner = _get_clipboard_owner()
+        if owner is None or owner.owns():
+            return
+        try:
+            ok = owner.set_text(self._clipboard_text)
+            log("clipboard: re-claimed text (ok=%s)" % ok)
+        except Exception as exc:
+            log("clipboard: re-claim failed: %s" % exc)
+
+    def _do_paste(self):
+        target = self.paste_target
+        active = self.x11.get_active_window()
+        focus = self.x11.get_input_focus()
+        log(
+            "paste: start target=%s active=%s focus=%s"
+            % (hex(target or 0), hex(active or 0), hex(focus or 0))
+        )
+        if not target or self._is_own_window(target):
+            log("paste: no external target window")
+            return False
+        if not self.x11.window_exists(target):
+            log("paste: target window no longer exists")
+            self.paste_target = 0
+            return False
+        self._paste_seq += 1
+        seq = self._paste_seq
+        self._paste_waiting = True
+        self._paste_keys_sent = False
+        self._paste_keys_sent_at = 0.0
+        self._paste_confirmed = False
+        self._paste_attempts = 0
+        self._paste_used_insert = False
+        self._paste_pid = self.x11.window_pid(target)
+        self._ensure_clipboard_owned()
+        log("paste: target pid=%s ts=%s" % (self._paste_pid, self._paste_timestamp))
+        self._ensure_focus_then_paste(target, seq)
         return True
 
-    def _paste_ctrl_down(self):
-        self.x11.send_keysym_event("Control_L", True)
-        GLib.timeout_add(25, self._paste_v_down)
+    def _ensure_focus_then_paste(self, target, seq, stage=0):
+        if seq != self._paste_seq:
+            return
+        if self._focus_on(target):
+            log("paste: input focus already on target %s" % hex(target))
+            self._begin_paste_attempt(target, seq)
+            return
+        if stage == 0:
+            # Ask the window manager first, using the hotkey release time so
+            # focus-stealing prevention accepts the activation.
+            log("paste: activating target via WM ts=%s" % self._paste_timestamp)
+            self.x11.activate_window(target, self._paste_timestamp)
+            self._poll_focus(
+                target, seq, 450, lambda ok: self._after_focus_stage(target, seq, 0, ok)
+            )
+        elif stage == 1:
+            self._bounce_focus(target, seq)
+        else:
+            # Last resort: set X input focus directly on the target.
+            log("paste: direct XSetInputFocus target=%s" % hex(target))
+            self.x11.set_input_focus(target)
+            self._poll_focus(
+                target, seq, 200, lambda ok: self._after_focus_stage(target, seq, 2, ok)
+            )
+
+    def _after_focus_stage(self, target, seq, stage, ok):
+        if seq != self._paste_seq:
+            return
+        if ok:
+            log(
+                "paste: focus on target after stage %d (active=%s focus=%s)"
+                % (
+                    stage,
+                    hex(self.x11.get_active_window() or 0),
+                    hex(self.x11.get_input_focus() or 0),
+                )
+            )
+            self._begin_paste_attempt(target, seq)
+            return
+        if stage == 0:
+            log(
+                "paste: WM activation did not focus target (active=%s focus=%s); bouncing"
+                % (
+                    hex(self.x11.get_active_window() or 0),
+                    hex(self.x11.get_input_focus() or 0),
+                )
+            )
+            self._ensure_focus_then_paste(target, seq, 1)
+        elif stage == 1:
+            self._ensure_focus_then_paste(target, seq, 2)
+        else:
+            log(
+                "paste: unable to focus target (active=%s focus=%s); aborting"
+                % (
+                    hex(self.x11.get_active_window() or 0),
+                    hex(self.x11.get_input_focus() or 0),
+                )
+            )
+            self._paste_give_up(
+                target, seq, "无法激活目标窗口，文字已复制到剪贴板"
+            )
+
+    def _bounce_focus(self, target, seq):
+        own_xid = 0
+        try:
+            gw = self.main_window.get_window()
+            if gw is not None:
+                own_xid = int(gw.get_xid())
+        except Exception:
+            pass
+        if not own_xid:
+            self._ensure_focus_then_paste(target, seq, 2)
+            return
+        log(
+            "paste: bounce own=%s focus=%s"
+            % (hex(own_xid), hex(self.x11.get_input_focus() or 0))
+        )
+        self._save_and_set_focusable(True)
+        self.x11.activate_window(own_xid, 0)
+
+        def after_own(ok):
+            if seq != self._paste_seq:
+                self._restore_panel_hints()
+                return
+            log(
+                "paste: bounce own focused=%s active=%s focus=%s"
+                % (
+                    ok,
+                    hex(self.x11.get_active_window() or 0),
+                    hex(self.x11.get_input_focus() or 0),
+                )
+            )
+            self.x11.activate_window(target, self._paste_timestamp)
+            self._poll_focus(target, seq, 450, after_target)
+
+        def after_target(ok):
+            self._restore_panel_hints()
+            if seq != self._paste_seq:
+                return
+            if ok:
+                log("paste: bounce focused target")
+                self._begin_paste_attempt(target, seq)
+            else:
+                log(
+                    "paste: bounce did not focus target (active=%s focus=%s); direct focus"
+                    % (
+                        hex(self.x11.get_active_window() or 0),
+                        hex(self.x11.get_input_focus() or 0),
+                    )
+                )
+                self._ensure_focus_then_paste(target, seq, 2)
+
+        self._poll_focus(own_xid, seq, 250, after_own)
+
+    def _begin_paste_attempt(self, target, seq):
+        if seq != self._paste_seq:
+            return
+        self._paste_attempts += 1
+        attempt = self._paste_attempts
+        self._paste_waiting = True
+        self._paste_keys_sent = False
+        self._ensure_clipboard_owned()
+        log(
+            "paste: Ctrl+V attempt %d active=%s focus=%s"
+            % (
+                attempt,
+                hex(self.x11.get_active_window() or 0),
+                hex(self.x11.get_input_focus() or 0),
+            )
+        )
+        # Clear stale synthetic modifiers from an interrupted paste.
+        for keysym in ("Control_L", "Shift_L", "v", "Insert"):
+            self.x11.send_keysym_event(keysym, False)
+        self._paste_keys_sent = True
+        self._paste_keys_sent_at = time.monotonic()
+        self._send_combo(
+            "Control_L",
+            "v",
+            seq,
+            lambda: self._after_paste_sent(target, seq, attempt),
+        )
+
+    def _send_combo(self, modifier, key, seq, on_done):
+        steps = [(modifier, True), (key, True), (key, False), (modifier, False)]
+        state = {"index": 0}
+
+        def step():
+            if seq != self._paste_seq:
+                return False
+            i = state["index"]
+            if i >= len(steps):
+                on_done()
+                return False
+            keysym, down = steps[i]
+            state["index"] = i + 1
+            self.x11.send_keysym_event(keysym, down)
+            GLib.timeout_add(20, step)
+            return False
+
+        step()
+
+    def _after_paste_sent(self, target, seq, attempt):
+        if seq != self._paste_seq:
+            return
+        log(
+            "paste: sent Ctrl+V attempt %d active=%s focus=%s confirmed=%s"
+            % (
+                attempt,
+                hex(self.x11.get_active_window() or 0),
+                hex(self.x11.get_input_focus() or 0),
+                self._paste_confirmed,
+            )
+        )
+        if self._paste_confirmed:
+            return
+        GLib.timeout_add(
+            750, lambda: self._check_paste_confirm(target, seq, attempt)
+        )
+
+    def _check_paste_confirm(self, target, seq, attempt):
+        if seq != self._paste_seq:
+            return False
+        if self._paste_confirmed or not self._paste_waiting:
+            return False
+        if attempt < 3:
+            log(
+                "paste: no clipboard request after attempt %d; refocusing and retrying"
+                % attempt
+            )
+            if attempt == 1:
+                self._refocus_for_retry(target, seq)
+            else:
+                # Last focus strategy: bounce through our own window so the
+                # target receives a real FocusIn cycle before pasting again.
+                log("paste: retrying with focus bounce")
+                self._bounce_focus(target, seq)
+        elif not self._paste_used_insert:
+            self._start_shift_insert(target, seq)
+        else:
+            self._paste_give_up(
+                target, seq, "已识别，但目标窗口未响应粘贴（文字已复制到剪贴板）"
+            )
         return False
 
-    def _paste_v_down(self):
-        self.x11.send_keysym_event("v", True)
-        GLib.timeout_add(30, self._paste_v_up)
-        return False
+    def _refocus_for_retry(self, target, seq):
+        if seq != self._paste_seq:
+            return
+        if not self._focus_on(target):
+            self._ensure_focus_then_paste(target, seq)
+            return
+        focus = self.x11.get_input_focus()
+        if focus != target:
+            # Focus may sit on an app helper window; try the toplevel itself.
+            log("paste: retry focusing toplevel (was %s)" % hex(focus or 0))
+            self.x11.set_input_focus(target)
 
-    def _paste_v_up(self):
-        self.x11.send_keysym_event("v", False)
-        GLib.timeout_add(25, self._paste_ctrl_up)
-        return False
+            def after():
+                if seq == self._paste_seq:
+                    self._begin_paste_attempt(target, seq)
+                return False
 
-    def _paste_ctrl_up(self):
-        self.x11.send_keysym_event("Control_L", False)
-        log("paste: sent Ctrl+V active=%s focus=%s" % (
-            hex(self.x11.get_active_window() or 0),
-            hex(self.x11.get_input_focus() or 0)))
-        self._schedule_hide_panel(200)
-        return False
+            GLib.timeout_add(40, after)
+            return
+        self._begin_paste_attempt(target, seq)
+
+    def _start_shift_insert(self, target, seq):
+        if seq != self._paste_seq:
+            return
+        self._paste_used_insert = True
+        self._paste_waiting = True
+        self._paste_keys_sent = False
+        self._ensure_clipboard_owned()
+        log(
+            "paste: no clipboard request after 3 Ctrl+V attempts; trying Shift+Insert"
+        )
+        focus = self.x11.get_input_focus()
+        if focus != target and self._focus_on(target):
+            self.x11.set_input_focus(target)
+        for keysym in ("Control_L", "Shift_L", "v", "Insert"):
+            self.x11.send_keysym_event(keysym, False)
+        self._paste_keys_sent = True
+        self._paste_keys_sent_at = time.monotonic()
+        self._send_combo(
+            "Shift_L", "Insert", seq, lambda: self._after_shift_insert_sent(target, seq)
+        )
+
+    def _after_shift_insert_sent(self, target, seq):
+        if seq != self._paste_seq:
+            return
+        log(
+            "paste: sent Shift+Insert active=%s focus=%s confirmed=%s"
+            % (
+                hex(self.x11.get_active_window() or 0),
+                hex(self.x11.get_input_focus() or 0),
+                self._paste_confirmed,
+            )
+        )
+        if self._paste_confirmed:
+            return
+
+        def check():
+            if seq != self._paste_seq:
+                return False
+            if self._paste_confirmed or not self._paste_waiting:
+                return False
+            self._paste_give_up(
+                target, seq, "已识别，但目标窗口未响应粘贴（文字已复制到剪贴板）"
+            )
+            return False
+
+        GLib.timeout_add(750, check)
+
+    def _paste_give_up(self, target, seq, message):
+        if seq != self._paste_seq:
+            return
+        self._paste_waiting = False
+        self._paste_keys_sent = False
+        log(
+            "paste: giving up target=%s pid=%s attempts=%d confirmed=%s"
+            % (
+                hex(target or 0),
+                self._paste_pid,
+                self._paste_attempts,
+                self._paste_confirmed,
+            )
+        )
+        self.set_status(message)
+        if self._pending_hide:
+            self._schedule_hide_panel(1000)
 
     def reinsert(self):
         text = self.main_window.get_text()
         if not text:
             self.set_status("没有可插入的文字")
             return
+        self._clipboard_text = text
         if not _clipboard_set(text):
             self.set_status("剪贴板写入失败")
             return
         if self._do_paste():
-            self.set_status("已再次插入")
+            self.set_status("正在插入…")
         else:
             self.set_status("请先点击目标窗口，再回到本窗口用「复制」粘贴")
 
@@ -2653,6 +3792,14 @@ class App:
                 pass
         self.monitor.dispose()
         self.single.close()
+        global _CLIPBOARD_OWNER, _CLIPBOARD_REQUEST_CALLBACK
+        _CLIPBOARD_REQUEST_CALLBACK = None
+        if _CLIPBOARD_OWNER is not None:
+            try:
+                _CLIPBOARD_OWNER.close()
+            except Exception:
+                pass
+            _CLIPBOARD_OWNER = None
         self.x11.close()
         Gtk.main_quit()
 
