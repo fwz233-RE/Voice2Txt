@@ -2349,6 +2349,9 @@ def _pixbuf_to_argb(pixbuf):
 class StatusNotifierItem(dbus.service.Object if dbus is not None else object):
     """Minimal org.kde.StatusNotifierItem implementation (SNI tray icon)."""
 
+    WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+    WATCHER_PATH = "/StatusNotifierWatcher"
+
     def __init__(self, app, pixmaps):
         if dbus is None:
             raise RuntimeError("dbus unavailable")
@@ -2358,15 +2361,101 @@ class StatusNotifierItem(dbus.service.Object if dbus is not None else object):
         self._idx = 0
         self._tooltip_title = "风扇转速"
         self._tooltip_sub = ""
+        self._registered = False
+        self._closed = False
+        self._health_timer = None
         self._bus = dbus.SessionBus()
         self._service_name = "org.kde.StatusNotifierItem-%d-1" % os.getpid()
         self._bus_name = dbus.service.BusName(self._service_name, bus=self._bus)
         super().__init__(self._bus, "/StatusNotifierItem")
-        watcher = self._bus.get_object(
-            "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
-        )
-        iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-        iface.RegisterStatusNotifierItem(self._service_name)
+        try:
+            self._bus.add_signal_receiver(
+                self._on_watcher_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+                arg0=self.WATCHER_NAME,
+            )
+            self._bus.add_signal_receiver(
+                self._on_host_registered,
+                signal_name="StatusNotifierHostRegistered",
+                dbus_interface="org.kde.StatusNotifierWatcher",
+                path=self.WATCHER_PATH,
+            )
+        except Exception as exc:
+            log("tray: SNI signal subscribe failed: %s" % exc)
+        self._register()
+        self._health_timer = GLib.timeout_add_seconds(5, self._health_tick)
+
+    def _register(self):
+        if self._closed:
+            return False
+        try:
+            watcher = self._bus.get_object(self.WATCHER_NAME, self.WATCHER_PATH)
+            iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+            iface.RegisterStatusNotifierItem(self._service_name)
+            if not self._registered:
+                log("tray: StatusNotifierItem registered")
+            self._registered = True
+            return True
+        except Exception as exc:
+            if self._registered:
+                log("tray: StatusNotifierItem lost watcher: %s" % exc)
+            self._registered = False
+            return False
+
+    def _watcher_items(self):
+        watcher = self._bus.get_object(self.WATCHER_NAME, self.WATCHER_PATH)
+        props = dbus.Interface(watcher, "org.freedesktop.DBus.Properties")
+        return [
+            str(i)
+            for i in props.Get(
+                "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"
+            )
+        ]
+
+    def _is_registered_with_watcher(self):
+        try:
+            unique = str(self._bus.get_name_owner(self._service_name))
+        except Exception:
+            return False
+        for item in self._watcher_items():
+            base = item.split("/", 1)[0]
+            if base in (unique, self._service_name):
+                return True
+        return False
+
+    def _on_watcher_owner_changed(self, _name, _old_owner, new_owner):
+        if self._closed:
+            return
+        if new_owner:
+            log("tray: watcher restarted (%s), re-registering" % new_owner)
+            self._registered = False
+            GLib.idle_add(self._register)
+
+    def _on_host_registered(self, *_args):
+        if self._closed:
+            return
+        GLib.idle_add(self._ensure_registered)
+
+    def _health_tick(self):
+        if self._closed:
+            return False
+        self._ensure_registered()
+        return True
+
+    def _ensure_registered(self):
+        if self._closed:
+            return False
+        try:
+            registered = self._is_registered_with_watcher()
+        except Exception:
+            registered = False
+        if registered:
+            self._registered = True
+        else:
+            self._registered = False
+            self._register()
+        return False
 
     def _tooltip_struct(self):
         return dbus.Struct(
@@ -2476,6 +2565,28 @@ class StatusNotifierItem(dbus.service.Object if dbus is not None else object):
             self.NewToolTip()
 
     def shutdown(self):
+        self._closed = True
+        if self._health_timer is not None:
+            try:
+                GLib.source_remove(self._health_timer)
+            except Exception:
+                pass
+            self._health_timer = None
+        try:
+            self._bus.remove_signal_receiver(
+                self._on_watcher_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+                arg0=self.WATCHER_NAME,
+            )
+            self._bus.remove_signal_receiver(
+                self._on_host_registered,
+                signal_name="StatusNotifierHostRegistered",
+                dbus_interface="org.kde.StatusNotifierWatcher",
+                path=self.WATCHER_PATH,
+            )
+        except Exception:
+            pass
         try:
             self.remove_from_connection()
         except Exception:
