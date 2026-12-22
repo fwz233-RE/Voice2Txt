@@ -2240,9 +2240,10 @@ class SingleInstance:
 # ----------------------------------------------------------------------
 # GTK UI
 # ----------------------------------------------------------------------
-CSS = b"""
+CSS_LIGHT = b"""
 #v2t-main, #v2t-settings {
     background-color: #f5f7fa;
+    color: #1f2933;
 }
 .v2t-status {
     background-color: #eaf2fd;
@@ -2259,7 +2260,7 @@ CSS = b"""
     font-size: 13px;
     font-weight: 600;
 }
-textview.v2t-text {
+textview.v2t-text, textview.v2t-text text {
     background-color: #ffffff;
     color: #1f2933;
     font-size: 15px;
@@ -2317,6 +2318,92 @@ button.v2t-primary:hover {
 .v2t-pill-bad {
     background-color: #fdecec;
     color: #b3261e;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+"""
+
+CSS_DARK = b"""
+#v2t-main, #v2t-settings {
+    background-color: #1e2024;
+    color: #e6edf3;
+}
+.v2t-status {
+    background-color: #1d2d44;
+    color: #93c5fd;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+}
+.v2t-recording {
+    background-color: #3b1d20;
+    color: #fca5a5;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 600;
+}
+textview.v2t-text, textview.v2t-text text {
+    background-color: #26292f;
+    color: #e6edf3;
+    caret-color: #60a5fa;
+    font-size: 15px;
+}
+button.v2t-primary {
+    background-color: #2563eb;
+    background-image: none;
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 16px;
+    font-weight: 600;
+}
+button.v2t-primary:hover {
+    background-color: #1d4ed8;
+}
+.v2t-card {
+    background-color: #26292f;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #383d47;
+    border-radius: 12px;
+}
+.v2t-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f1f5f9;
+}
+.v2t-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #cbd5e1;
+}
+.v2t-muted {
+    color: #94a3b8;
+    font-size: 12px;
+}
+.v2t-error {
+    color: #f87171;
+    font-size: 12px;
+}
+.v2t-amount {
+    font-size: 28px;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+.v2t-pill-ok {
+    background-color: #163626;
+    color: #6ee7b7;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.v2t-pill-bad {
+    background-color: #3b1d20;
+    color: #fca5a5;
     border-radius: 999px;
     padding: 2px 10px;
     font-size: 12px;
@@ -3939,14 +4026,57 @@ class App:
         Gtk.main_quit()
 
 
+_CSS_PROVIDER = None
+
+
+def _is_dark_theme():
+    try:
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            if settings.get_property("gtk-application-prefer-dark-theme"):
+                return True
+            theme_name = (settings.get_property("gtk-theme-name") or "").lower()
+            if "dark" in theme_name:
+                return True
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        ).decode("utf-8", "ignore").lower()
+        if "prefer-dark" in out:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _apply_theme_css(*_args):
+    global _CSS_PROVIDER
+    try:
+        screen = Gdk.Screen.get_default()
+        if screen is None:
+            return
+        if _CSS_PROVIDER is None:
+            _CSS_PROVIDER = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, _CSS_PROVIDER, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        dark = _is_dark_theme()
+        _CSS_PROVIDER.load_from_data(CSS_DARK if dark else CSS_LIGHT)
+    except Exception:
+        pass
+
+
 def _install_css():
     try:
-        provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
-        screen = Gdk.Screen.get_default()
-        Gtk.StyleContext.add_provider_for_screen(
-            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        _apply_theme_css()
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.connect("notify::gtk-theme-name", _apply_theme_css)
+            settings.connect("notify::gtk-application-prefer-dark-theme", _apply_theme_css)
     except Exception:
         pass
 
