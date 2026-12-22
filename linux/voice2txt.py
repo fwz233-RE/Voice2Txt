@@ -68,7 +68,7 @@ try:
 except Exception:
     dbus = None
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_ENDPOINT = "https://api.deepseek.com/v1/tools/asr"
 
 APP_DIR_NAME = "Voice2Txt"
